@@ -4,3 +4,6 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # The saved model must be retrained when scikit-learn changes.
+      - dependency-name: scikit-learn

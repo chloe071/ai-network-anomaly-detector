@@ -2,24 +2,24 @@
 
 ![tests](https://github.com/chloe071/ai-network-anomaly-detector/actions/workflows/tests.yml/badge.svg)
 
-An AI-powered network anomaly detection dashboard built with Flask, Tailwind, Chart.js, and an Isolation Forest model trained on the NSL-KDD intrusion detection dataset. The app simulates network traffic, runs the model to flag suspicious flows, visualizes anomalies in a SOC-style dashboard, and logs detections to SQLite with severity and tags.
+An AI-powered network anomaly detection dashboard built with Flask, Tailwind, Chart.js, and an Isolation Forest model. The app simulates network traffic, runs the model to flag suspicious flows, visualizes anomalies in a SOC-style dashboard, and logs detections to SQLite with severity and tags.
 
 ## Features
 
 ### AI anomaly detection
-- Isolation Forest model trained in Google Colab on NSL-KDD and exported with joblib
+- Isolation Forest model trained on simulated flows by `train_model.py`
 - Live traffic simulator feeds flows into the model to compute anomaly scores
 - The same model scores uploaded CSV files and JSON flows sent to an API endpoint
 
 ### SOC-style dashboard
 - Dark UI built with Tailwind CSS
 - Cards for total packets, anomalies, and top source IPs
-- Chart.js visualizations: packet length distribution and anomaly scores over time
-- Recent anomalies table with source/destination IPs, ports, length, score, and timestamp
+- Chart.js visualizations: packet length and anomaly scores over time
+- Recent anomalies table with source/destination IPs, ports, length, score, severity, tag, and time
 
 ### Alert severity and tagging
-- **Severity** (low, medium, high) based on port, packet length, and score
-- **Tag** such as "Unusual packet size" or "Suspicious outbound port"
+- **Severity** (low, medium, high) based on port and packet length
+- **Tag** such as "Unusual packet size" or "Unusual source port"
 - Anomalies saved to SQLite via Flask-SQLAlchemy
 
 ### Extensible pipeline
@@ -33,43 +33,38 @@ An AI-powered network anomaly detection dashboard built with Flask, Tailwind, Ch
 | Backend | Python, Flask, Flask-SQLAlchemy (SQLite) |
 | ML | scikit-learn (Isolation Forest), joblib, pandas, NumPy |
 | Frontend | Tailwind CSS (Play CDN), Chart.js, vanilla JavaScript |
-| Data | NSL-KDD intrusion detection dataset |
+| Data | Simulated flows |
 | Testing | pytest, GitHub Actions |
 
 ## Architecture
 
 ```text
-Training (Colab)                    App runtime (Flask)
-────────────────                    ───────────────────
-Load NSL-KDD                        Simulate traffic / upload CSV / POST JSON
-Select numeric features      ──►    Map flows onto model features
-Train Isolation Forest              Score with Isolation Forest
-Evaluate (F1) on test split         Classify severity + tag
-Export .joblib files                Log anomalies to SQLite
+Training (train_model.py)           App runtime (Flask)
+─────────────────────────           ───────────────────
+Simulate 5,000 flows                Simulate traffic / upload CSV / POST JSON
+Train Isolation Forest       ──►    Score packet length and ports
+Test on 5,000 new flows             Add severity + tag
+Export flow_model.joblib            Log anomalies to SQLite
                                     Serve dashboard + JSON API
 ```
 
-## Getting Started
-
-### 1. Clone and set up
+## Quick Demo
 
 ```bash
 git clone https://github.com/chloe071/ai-network-anomaly-detector.git
 cd ai-network-anomaly-detector
-python3 -m venv env
-source env/bin/activate      # Windows: env\Scripts\activate
+python3 -m venv venv
+source venv/bin/activate          # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-```
-
-The trained model files `isolation_forest.joblib` and `feature_cols.joblib` are included in the repository root.
-
-### 2. Run the app
-
-```bash
 python app.py
 ```
 
-Open http://127.0.0.1:5000. The SQLite database is created automatically on first run.
+On Windows, use `python -m venv venv` for the third line. Open http://127.0.0.1:5003. The trained model is included, and the database is created on first run. Page styles and charts load from the internet.
+
+1. Click **Capture Traffic (10s)** and wait for "Capture finished".
+2. Click **Detect Anomalies**. Expect roughly 10 of 100 flows, because about 10% are generated as unusual.
+3. Point out the large packets and odd ports in the table, with their severity and tag.
+4. Choose `example_flows.csv` and click **Run Detection on CSV**: it finds 2 anomalies in 8 rows, the two packets over 500 bytes.
 
 ## How to Use
 
@@ -92,7 +87,7 @@ Under **Import flows CSV**, choose the file and click **Run Detection on CSV**. 
 ### API: `/api/detect`
 
 ```bash
-curl -X POST http://127.0.0.1:5000/api/detect \
+curl -X POST http://127.0.0.1:5003/api/detect \
   -H "Content-Type: application/json" \
   -d @example_flows.json
 ```
@@ -110,21 +105,19 @@ Request body format (see [`example_flows.json`](example_flows.json)):
 
 The response includes `total_flows`, `total_anomalies`, and the anomalous flows with scores. Invalid input (missing fields, non-numeric values, more than 10,000 flows) returns a `400` error.
 
-## Model Training (NSL-KDD)
+## Model Training
 
-Training was done in a separate Google Colab notebook:
-
-1. Install scikit-learn, pandas, and joblib.
-2. Load the NSL-KDD training data.
-3. Build a numeric feature matrix and binary labels (normal vs. attack).
-4. Train an Isolation Forest (`n_estimators=200`, `contamination=0.1`, `random_state=42`).
-5. Evaluate on a held-out test set and record the F1 score.
-6. Export the artifacts:
-
-```python
-joblib.dump(iso, "isolation_forest.joblib")
-joblib.dump(feature_cols, "feature_cols.joblib")
+```bash
+python train_model.py
 ```
+
+This trains an Isolation Forest (200 trees, `contamination=0.1`) on 5,000 simulated flows without using their labels, then tests it on 5,000 new ones. Result: 100% precision and 98% recall **on simulated traffic**, where the unusual flows are easy to separate. It is not a measure of real-world accuracy.
+
+scikit-learn is pinned to 1.7.2 because saved models only load reliably in the version that created them. To upgrade, change the pin and run `train_model.py` again.
+
+### Earlier NSL-KDD model
+
+The first version used a model trained in Google Colab on NSL-KDD, kept in [`nsl_kdd_model/`](nsl_kdd_model/). NSL-KDD records describe connections (duration, bytes, connection counts), which simulated flows don't have, so packet length and ports were being fed into unrelated columns and almost every flow was flagged. The app now uses a model trained on the same fields it scores.
 
 ## Running Tests
 
@@ -133,19 +126,18 @@ pip install pytest
 pytest -q
 ```
 
-Tests cover the JSON API, CSV upload, and input validation. They run automatically on every push.
+Tests cover the model, capture and dashboard, JSON API, CSV upload, and input validation. They run automatically on every push.
 
 ## Limitations
 
-- **Feature mapping:** the model uses five NSL-KDD feature columns (0, 4, 5, 22, 23). Simulated and uploaded flows don't contain those exact fields, so packet length and ports are mapped onto those slots. Scores show the pipeline working end to end but aren't a validated detector for real traffic.
-- **Dashboard chart scores** use a simple z-score on the current capture, separate from the Isolation Forest results.
+- **Simple features:** the model only sees packet length and ports. Any source port other than 80 or 443 looks unusual to it, so ordinary client traffic from a real network would be flagged.
 - **Traffic is simulated**, not captured from a real interface.
 - **No authentication** — intended for local use only.
 
 ## Possible Extensions
 
 - Use real PCAP data converted to CSV for realistic flows
-- Retrain the model on features that match the flow data
+- Train and test on real flow data, such as CIC-IDS2017
 - Add a `/history` page with filters by time range, source IP, and severity
 - Add authentication and role-based access
 - Try other models (e.g., autoencoders) or ensemble scoring
@@ -155,6 +147,10 @@ Tests cover the JSON API, CSV upload, and input validation. They run automatical
 - Fixed the CSV upload route, which was broken by a typo (`request.file` → `request.files`).
 - `python app.py` now actually starts the server.
 - Added input validation and size limits to the upload and API routes.
+- Replaced the mismatched NSL-KDD model, so normal traffic is no longer flagged.
+- Pinned scikit-learn; newer versions could not load the saved model and the app failed to start.
+- The dashboard and Detect button now use the same model, so their numbers match.
+- CSV values are shown as plain text, which prevents script injection.
 - Added a `requirements.txt`, example input files, and automated tests.
 
 ## Why This Project

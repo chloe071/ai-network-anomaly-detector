@@ -17,7 +17,7 @@
             <div>
                 <h1 class="text-3xl font-bold tracking-tight">AI Network Anomaly Detector</h1>
                 <p class="text-sm text-slate-400 mt-1">
-                    Simulated traffic • Z-score anomaly detection • Live dashboard
+                    Simulated traffic • Isolation Forest anomaly detection
                 </p>
             </div>
         </header>
@@ -72,7 +72,7 @@
         <!-- Charts -->
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
             <div class="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
-                <h2 class="text-sm font-semibold mb-2">Packet Length Distribution</h2>
+                <h2 class="text-sm font-semibold mb-2">Packet Length Over Time</h2>
                 <canvas id="lengthChart" class="w-full h-64"></canvas>
             </div>
             <div class="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
@@ -83,7 +83,7 @@
 
         <!-- Anomaly list -->
         <div class="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
-            <h2 class="text-sm font-semibold mb-3">Recent Anomalies</h2>
+            <h2 class="text-sm font-semibold mb-3">Most Unusual Flows</h2>
 <div class="overflow-x-auto">
   <table class="min-w-full text-xs text-left border-collapse">
     <thead class="bg-slate-900/80 text-slate-300">
@@ -94,6 +94,8 @@
         <th class="px-3 py-2 font-medium">Dst Port</th>
         <th class="px-3 py-2 font-medium">Length</th>
         <th class="px-3 py-2 font-medium">Score</th>
+        <th class="px-3 py-2 font-medium">Severity</th>
+        <th class="px-3 py-2 font-medium">Tag</th>
         <th class="px-3 py-2 font-medium">Time</th>
       </tr>
     </thead>
@@ -109,12 +111,36 @@
             document.getElementById('status').textContent = msg;
         }
 
+        // textContent (not innerHTML) so values from a CSV can never run as code.
+        function showAnomalies(anomalies) {
+            const tbody = document.getElementById('results');
+            tbody.textContent = '';
+            (anomalies || []).forEach(a => {
+                const tr = document.createElement('tr');
+                tr.className = 'hover:bg-slate-900/60';
+                const time = new Date(a.timestamp * 1000);
+                [
+                    a.src_ip, a.dst_ip, a.src_port, a.dst_port,
+                    Number(a.length).toFixed(1), Number(a.anomaly_score).toFixed(3),
+                    a.severity, a.tag,
+                    a.timestamp && !isNaN(time) ? time.toLocaleTimeString() : '-'
+                ].forEach(value => {
+                    const td = document.createElement('td');
+                    td.className = 'px-3 py-2';
+                    td.textContent = value ?? '-';
+                    tr.appendChild(td);
+                });
+                tbody.appendChild(tr);
+            });
+        }
+
         function capture() {
             setStatus('Capturing traffic for 10 seconds...');
             fetch('/start_capture')
                 .then(r => r.json())
                 .then(data => {
-                    setStatus(data.status || 'Capture started. Click Detect after ~10s.');
+                    setStatus(data.status);
+                    setTimeout(() => setStatus('Capture finished. Click Detect Anomalies.'), 11500);
                 })
                 .catch(() => setStatus('Error starting capture.'));
         }
@@ -129,24 +155,7 @@
                 return;
             }
             setStatus(`Found ${data.total_anomalies} anomalies in ${data.total_packets} packets.`);
-
-            const tbody = document.getElementById('results');
-            tbody.innerHTML = '';
-
-            data.anomalies.forEach(a => {
-                const tr = document.createElement('tr');
-                tr.className = 'hover:bg-slate-900/60';
-                tr.innerHTML = `
-                    <td class="px-3 py-2">${a.src_ip}</td>
-                    <td class="px-3 py-2">${a.dst_ip}</td>
-                    <td class="px-3 py-2">${a.src_port}</td>
-                    <td class="px-3 py-2">${a.dst_port}</td>
-                    <td class="px-3 py-2">${a.length.toFixed(1)}</td>
-                    <td class="px-3 py-2">${a.anomaly_score.toFixed(3)}</td>
-                    <td class="px-3 py-2">${new Date(a.timestamp * 1000).toLocaleTimeString()}</td>
-                `;
-                tbody.appendChild(tr);
-            });
+            showAnomalies(data.anomalies);
 
             // Also refresh dashboard stats
             loadDashboard();
@@ -255,25 +264,8 @@
             return;
         }
         setStatus(`CSV: ${data.total_anomalies} anomalies in ${data.total_rows} rows.`);
-        // Render anomalies in the same table
-        const tbody = document.getElementById('results');
-        tbody.innerHTML = '';
-        (data.anomalies || []).forEach(a => {
-            const tr = document.createElement('tr');
-            tr.className = 'hover:bg-slate-900/60';
-            tr.innerHTML = `
-                <td class="px-3 py-2">${a.src_ip}</td>
-                <td class="px-3 py-2">${a.dst_ip}</td>
-                <td class="px-3 py-2">${a.src_port}</td>
-                <td class="px-3 py-2">${a.dst_port}</td>
-                <td class="px-3 py-2">${Number(a.length).toFixed(1)}</td>
-                <td class="px-3 py-2">${Number(a.anomaly_score).toFixed(3)}</td>
-                <td class="px-3 py-2">${
-                    a.timestamp ? new Date(a.timestamp * 1000).toLocaleTimeString() : '-'
-                }</td>
-            `;
-            tbody.appendChild(tr);
-        });
+
+            showAnomalies(data.anomalies);
     })
     .catch(() => setStatus('Error processing CSV upload.'));
 }

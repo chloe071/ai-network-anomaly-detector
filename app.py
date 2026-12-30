@@ -8,36 +8,33 @@ import time
 import os
 import joblib
 
+from traffic import FEATURES, make_flow
+
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
-iso_model = joblib.load(os.path.join(BASE_DIR, "isolation_forest.joblib"))
-feature_cols = joblib.load(os.path.join(BASE_DIR, "feature_cols.joblib"))
+flow_model = joblib.load(os.path.join(BASE_DIR, "flow_model.joblib"))
 
 REQUIRED_COLS = {'src_ip', 'dst_ip', 'src_port', 'dst_port', 'length', 'timestamp'}
 MAX_FLOWS = 10_000
 
 
-def build_features(df):
-    """Map flow fields onto the model's NSL-KDD feature columns.
-
-    Note: the model was trained on NSL-KDD numeric features, and live flows
-    don't have all of those fields, so packet length and ports are mapped
-    onto feature slots 0, 4, 5, 22, 23. See README "Limitations".
-    """
-    return pd.DataFrame({
-        0: pd.to_numeric(df['length']),
-        4: pd.to_numeric(df['src_port']),
-        5: pd.to_numeric(df['dst_port']),
-        22: pd.to_numeric(df['length']),
-        23: pd.to_numeric(df['dst_port']),
-    })[feature_cols].astype(float)
-
-
 def score_flows(df):
-    """Add anomaly_score and is_anomaly columns using the Isolation Forest."""
-    X_live = build_features(df)
-    df['is_anomaly'] = (iso_model.predict(X_live) == -1)
-    df['anomaly_score'] = -iso_model.decision_function(X_live)  # higher = more anomalous
+    """Score flows with the Isolation Forest and label the unusual ones."""
+    features = df[FEATURES].apply(pd.to_numeric).astype(float)
+    if not np.isfinite(features.to_numpy()).all():
+        raise ValueError("Flow values must be finite numbers")
+    df = df.assign(**{name: features[name] for name in FEATURES})
+    df['is_anomaly'] = (flow_model.predict(features) == -1)
+    df['anomaly_score'] = -flow_model.decision_function(features)  # above 0 = anomaly
+    df['severity'] = df.apply(classify_severity, axis=1)
+    df['tag'] = df.apply(classify_tag, axis=1)
     return df
+
+def anomaly_records(df, limit=None):
+    """Most unusual flows first, ready for JSON (blank cells become null)."""
+    rows = df[df['is_anomaly']].sort_values('anomaly_score', ascending=False)
+    rows = rows if limit is None else rows.head(limit)
+    rows = rows.astype(object)
+    return rows.where(rows.notna(), None).to_dict('records')
 
 # ----------------------
 # Flask + DB setup
@@ -74,11 +71,15 @@ class AnomalyEvent(db.Model):
 
     capture = db.relationship('Capture', backref=db.backref('anomalies', lazy=True))
 
+with app.app_context():
+    db.create_all()
+
 # ----------------------
 # In‑memory capture state
 # ----------------------
 packets = []
 capture_active = False
+capture_lock = threading.Lock()
 
 def simulate_capture():
     """
@@ -88,55 +89,42 @@ def simulate_capture():
     global packets, capture_active
     packets = []
     start_ts = time.time()
-    capture_active = True
+    rng = np.random.default_rng()
+    try:
+        for _ in range(100):
+            time.sleep(0.1)  # ~10 seconds total
+            flow, _ = make_flow(rng)
+            packets.append(flow)
 
-    for _ in range(100):
-        if not capture_active:
-            break
-        time.sleep(0.1)  # ~10 seconds total
+        with app.app_context():
+            db.session.add(Capture(started_at=start_ts, packet_count=len(packets)))
+            db.session.commit()
+    finally:
+        capture_active = False
 
-        # 10% anomalies: bigger length, weird ports
-        if np.random.random() < 0.1:
-            pkt_size = np.random.normal(500, 100)
-            src_port = np.random.choice([80, 443, 8080, 9999])
-        else:
-            pkt_size = np.random.normal(100, 20)
-            src_port = np.random.choice([80, 443])
-
-        packets.append({
-            'src_ip': f'192.168.1.{np.random.randint(1, 255)}',
-            'dst_ip': '10.0.0.1',
-            'src_port': int(src_port),
-            'dst_port': int(np.random.choice([80, 443])),
-            'length': float(max(0, pkt_size)),
-            'timestamp': float(time.time())
-        })
-
-    capture_active = False
-
-    # Save capture metadata in DB
-    with app.app_context():
-        cap = Capture(started_at=start_ts, packet_count=len(packets))
-        db.session.add(cap)
-        db.session.commit()
+def capture_problem():
+    """Explain why results aren't available yet, or return None."""
+    if capture_active:
+        return f'Capture still running: {len(packets)} of 100 packets so far.'
+    if len(packets) < 10:
+        return 'Click Capture Traffic first.'
+    return None
 
 #Severity and tag anomalies
 def classify_severity(row):
-    weird_port = row['src_port'] not in (80, 443)
-    big_packet = row['length'] > 400
-    high_score = row['anomaly_score'] > 0.5
-
-    if weird_port and big_packet and high_score:
+    odd_port = row['src_port'] not in (80, 443)
+    big_packet = row['length'] > 300
+    if odd_port and big_packet:
         return "high"
-    if big_packet or high_score:
+    if odd_port or big_packet:
         return "medium"
     return "low"
 
 def classify_tag(row):
-    if row['length'] > 400:
+    if row['length'] > 300:
         return "Unusual packet size"
     if row['src_port'] not in (80, 443):
-        return "Suspicious outbound port"
+        return "Unusual source port"
     return "General anomaly"
 
 # ----------------------
@@ -152,6 +140,11 @@ def start_capture():
     """
     Start simulated capture in a background thread.
     """
+    global capture_active
+    with capture_lock:
+        if capture_active:
+            return jsonify({'status': 'A capture is already running.'}), 409
+        capture_active = True
     t = threading.Thread(target=simulate_capture, daemon=True)
     t.start()
     return jsonify({'status': 'Capturing traffic for ~10 seconds...'})
@@ -159,44 +152,29 @@ def start_capture():
 @app.route('/detect')
 def detect():
     """
-    Use Isolation Forest (trained on NSL-KDD) to score current packets,
+    Use Isolation Forest to score current packets,
     return top anomalies as JSON, and log them to SQLite with severity + tag.
     """
-    if len(packets) < 10:
-        return jsonify({'error': f'Capture first! Only {len(packets)} packets'})
+    problem = capture_problem()
+    if problem:
+        return jsonify({'error': problem})
 
     # Current capture as DataFrame
     df = pd.DataFrame(packets)
 
     df = score_flows(df)
 
-    # ---- Save anomalies to SQLite with severity + tag ----
-    with app.app_context():
-        cap = Capture.query.order_by(Capture.id.desc()).first()
-        if cap:
-            for row in df[df['is_anomaly']].to_dict('records'):
-                sev = classify_severity(row)   # must return a string
-                tag = classify_tag(row)        # must return a string
+    # Save to SQLite. Clicking Detect twice replaces the rows for this capture.
+    cap = Capture.query.order_by(Capture.id.desc()).first()
+    if cap:
+        AnomalyEvent.query.filter_by(capture_id=cap.id).delete()
+        for row in anomaly_records(df):
+            row.pop('is_anomaly')
+            db.session.add(AnomalyEvent(capture_id=cap.id, **row))
+        db.session.commit()
 
-                event = AnomalyEvent(
-                    capture_id=cap.id,
-                    src_ip=row['src_ip'],
-                    dst_ip=row['dst_ip'],
-                    src_port=row['src_port'],
-                    dst_port=row['dst_port'],
-                    length=row['length'],
-                    anomaly_score=row['anomaly_score'],
-                    timestamp=row['timestamp'],
-                    severity=sev,
-                    tag=tag,
-                )
-                db.session.add(event)
-            db.session.commit()
-
-    # ---- JSON response for the frontend ----
-    results = df[df['is_anomaly']].head(5).to_dict('records')
     return jsonify({
-        'anomalies': results,
+        'anomalies': anomaly_records(df, limit=50),
         'total_anomalies': int(df['is_anomaly'].sum()),
         'total_packets': int(len(df))
     })
@@ -206,18 +184,15 @@ def dashboard():
     """
     Return stats + time‑series data for Chart.js.
     """
-    if len(packets) < 10:
-        return jsonify({'error': f'Capture first! Only {len(packets)} packets'})
+    problem = capture_problem()
+    if problem:
+        return jsonify({'error': problem})
 
-    df = pd.DataFrame(packets)
-    features = ['length', 'src_port', 'dst_port']
-
-    z_scores = np.abs((df[features] - df[features].mean()) / df[features].std())
-    df['anomaly_score'] = z_scores.max(axis=1)
+    df = score_flows(pd.DataFrame(packets))
 
     stats = {
         'total_packets': int(len(df)),
-        'anomalies': int((df['anomaly_score'] > 3).sum()),
+        'anomalies': int(df['is_anomaly'].sum()),
         'top_src_ips': df['src_ip'].value_counts().head(5).to_dict()
     }
 
@@ -247,6 +222,8 @@ def upload_csv():
 
     if not REQUIRED_COLS.issubset(df.columns):
         return jsonify({'error': f'CSV missing required columns: {sorted(REQUIRED_COLS)}'}), 400
+    if df.empty:
+        return jsonify({'error': 'CSV has no rows'}), 400
     if len(df) > MAX_FLOWS:
         return jsonify({'error': f'CSV has more than {MAX_FLOWS} rows'}), 400
 
@@ -255,11 +232,10 @@ def upload_csv():
     except (ValueError, TypeError):
         return jsonify({'error': 'length, src_port, and dst_port must be numeric'}), 400
 
-    anomalies = df[df['is_anomaly']].to_dict('records')
     return jsonify({
         'total_rows': int(len(df)),
         'total_anomalies': int(df['is_anomaly'].sum()),
-        'anomalies': anomalies[:50]  # limit payload size
+        'anomalies': anomaly_records(df, limit=50)  # limit payload size
     })
 
 @app.route('/api/detect', methods=['POST'])
@@ -297,18 +273,15 @@ def api_detect():
     except (ValueError, TypeError):
         return jsonify({'error': 'length, src_port, and dst_port must be numeric'}), 400
 
-    anomalies = df[df['is_anomaly']].to_dict('records')
 
     return jsonify({
         'total_flows': int(len(df)),
         'total_anomalies': int(df['is_anomaly'].sum()),
-        'anomalies': anomalies
+        'anomalies': anomaly_records(df)
     })
 
 # ----------------------
 # Main
 # ----------------------
 if __name__ == '__main__':
-    with app.app_context():
-        db.create_all()
-    app.run(debug=os.environ.get('FLASK_DEBUG') == '1')
+    app.run(port=int(os.environ.get('PORT', 5003)), debug=os.environ.get('FLASK_DEBUG') == '1')
